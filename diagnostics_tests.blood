@@ -1,0 +1,54 @@
+namespace relink
+
+priv const PS: str = "  638 05-21:23:53 /System/Library/Support/mediasharingd\n43423       02:00 /Users/z/Applications/Relink.app/Contents/MacOS/Relink\n43490    01:01:49 /System/Library/CoreServices/UniversalControl.app/Contents/MacOS/UniversalControl\n43491       01:49 /usr/libexec/sharingd\n"
+
+test "etime" {
+    assert parse_etime("01:49") == .Some(109)
+    assert parse_etime("01:01:49") == .Some(3709)
+    assert parse_etime("05-21:23:53") == .Some(509033)
+    assert parse_etime("junk") is .None
+}
+
+test "finds daemons by exact name" {
+    assert find_proc(PS, "sharingd") == .Some(Proc { pid: 43491, up_secs: 109 })
+    assert find_proc(PS, "UniversalControl") == .Some(Proc { pid: 43490, up_secs: 3709 })
+    assert find_proc(PS, "rapportd") is .None
+    assert find_proc(PS, "Relink") is .Some(_)
+    assert find_proc(PS, "Relink", 43423) is .None
+}
+
+test "awdl states" {
+    assert parse_awdl("awdl0: flags=8863<UP,BROADCAST,RUNNING> mtu 1500\n\tstatus: active\n") == .Active
+    assert parse_awdl("awdl0: flags=8863<UP,BROADCAST> mtu 1500\n\tstatus: inactive\n") == .Inactive
+    assert parse_awdl("awdl0: flags=8822<BROADCAST,SMART> mtu 1500\n\tstatus: inactive\n") == .Down
+    assert parse_awdl("") == .Missing
+}
+
+test "peers are distinct remote hosts" {
+    let t = "rapportd 43492 z 28u IPv4 0xe8 0t0 TCP *:55022 (LISTEN)\nrapportd 43492 z 28u IPv4 0xe8 0t0 TCP 192.168.1.74:55039->192.168.1.148:50361 (ESTABLISHED)\nrapportd 43492 z 28u IPv4 0xe8 0t0 TCP 192.168.1.74:55040->192.168.1.148:50362 (ESTABLISHED)\nrapportd 43492 z 28u IPv4 0xe8 0t0 TCP [fe80::1]:55022->[fe80::2]:59817 (ESTABLISHED)\nrapportd 43492 z 28u IPv4 0xe8 0t0 TCP 127.0.0.1:5->127.0.0.1:6 (ESTABLISHED)\nrapportd 43492 z 28u IPv4 0xe8 0t0 TCP 10.0.0.1:5->10.0.0.9:6 (CLOSE_WAIT)\n"
+    assert parse_peers(t) == 2
+    assert parse_peers("") == 0
+}
+
+test "restart is judged by pid" {
+    let a = Proc { pid: 1, up_secs: 9 }
+    let b = Proc { pid: 2, up_secs: 0 }
+    assert restarted([.Some(a), .Some(a), .None], [.Some(b), .Some(a), .Some(b)]) == 2
+    assert restarted([.Some(a)], [.None]) == 0
+}
+
+test "headline never claims health it did not see" {
+    let p = Proc { pid: 1, up_secs: 5 }
+    let r = Report { daemons: [.Some(p), .Some(p), .Some(p)], awdl: .Some(.Active), peers: .Some(1), relink: .Some(p), last: .Some(LastReset { at: 100, restarted: 3 }), now: 220 }
+    assert headline(r) == "🟢 Running, device connected"
+    assert lines(r)[7] == "Last reset: 2m ago, 3 of 3 services restarted"
+    r.peers = .Some(0)
+    assert headline(r) == "🟡 Running, no device connected"
+    r.peers = .None
+    assert headline(r).starts_with("🟡")
+    r.awdl = .Some(.Down)
+    assert headline(r) == "🔴 awdl0 is down"
+    r.daemons = [.Some(p), .None, .Some(p)]
+    assert headline(r) == "🔴 1 of 3 services not running"
+    assert lines(r)[3] == "sharingd: NOT RUNNING"
+}

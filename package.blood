@@ -1,0 +1,25 @@
+/// Relink: a menu bar app that resets the Universal Control link and shows whether it is running.
+Package {
+    name: "relink"
+    version: "0.2.0"
+    entry: "relink.main"
+    ffi: Ffi {
+        symbols: [
+            "relink_*", "objc_allocateClassPair", "objc_registerClassPair", "class_addMethod", "sel_registerName",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "NSObject", "NSApplication", "NSStatusBar", "NSString", "NSImage", "NSMenu", "NSMenuItem",
+            "NSAppleScript", "NSAlert", "NSUserDefaults",
+            "alloc", "init", "new", "release", "retain", "run", "runModal",
+            "sharedApplication", "setActivationPolicy:", "activateIgnoringOtherApps:",
+            "systemStatusBar", "statusItemWithLength:", "button", "setImage:", "setMenu:",
+            "imageWithSystemSymbolName:accessibilityDescription:",
+            "stringWithUTF8String:", "UTF8String",
+            "setDelegate:", "removeAllItems", "addItem:", "addItemWithTitle:action:keyEquivalent:",
+            "separatorItem", "setTarget:",
+            "initWithSource:", "executeAndReturnError:", "objectForKey:", "intValue",
+            "setMessageText:", "setInformativeText:",
+            "standardUserDefaults", "setInteger:forKey:", "integerForKey:",
+        ]
+        macos: Link { frameworks: ["AppKit", "Foundation"] }
+    }
+}

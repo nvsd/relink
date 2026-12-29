@@ -1,0 +1,188 @@
+/// What Relink can observe about the link, and how it is worded. Parsing is pure; `collect` runs the tools.
+namespace relink
+
+/// The daemons that a reset restarts.
+pub const DAEMONS: [str; 3] = ["UniversalControl", "sharingd", "rapportd"]
+
+@derive(Copy, Eq, Show)
+pub struct Proc { pid: u64, up_secs: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Awdl { Missing, Down, Inactive, Active }
+
+@derive(Copy, Eq, Show)
+pub struct LastReset { at: u64, restarted: u64 }
+
+pub struct Report {
+    /// In the order of `DAEMONS`.
+    daemons: Vec<Option<Proc>>
+    /// `.None` when the tool that reports it could not run.
+    awdl: Option<Awdl>
+    /// Other devices with a TCP connection to rapportd or UniversalControl.
+    peers: Option<u64>
+    relink: Option<Proc>
+    last: Option<LastReset>
+    now: u64
+}
+
+priv fn fields(line: str) -> Vec<str> { line.split(" ").filter { f => !f.is_empty() } }
+
+/// Seconds in the `[[dd-]hh:]mm:ss` that `ps` prints as `etime`.
+pub fn parse_etime(s: str) -> Option<u64> {
+    let days: u64 = 0
+    let clock = s.clone()
+    let halves = s.split("-")
+    if halves.len() == 2 {
+        days = std.num.parse_u64(halves[0]) ?? return .None
+        clock = halves[1].clone()
+    }
+    let total: u64 = 0
+    for part in clock.split(":") {
+        let n = std.num.parse_u64(part) ?? return .None
+        total = total * 60 + n
+    }
+    .Some(days * 86400 + total)
+}
+
+/// The process called `name` in the output of `ps -axo pid=,etime=,comm=`, other than `skip`.
+pub fn find_proc(ps: str, name: str, skip: u64 = 0) -> Option<Proc> {
+    let suffix = "/$name"
+    for line in ps.lines() {
+        let f = fields(line)
+        if f.len() >= 3 && (line.trim().ends_with(suffix) || f[2] == name) {
+            let pid = std.num.parse_u64(f[0]) ?? continue
+            if pid == skip { continue }
+            let .Some(up_secs) = parse_etime(f[1]) else { continue }
+            return .Some(Proc { pid, up_secs })
+        }
+    }
+    .None
+}
+
+pub fn parse_awdl(ifconfig: str) -> Awdl {
+    if !ifconfig.contains("flags=") { return .Missing }
+    if !(ifconfig.contains("<UP,") || ifconfig.contains("<UP>")) { return .Down }
+    if ifconfig.contains("status: active") { .Active } else { .Inactive }
+}
+
+/// Counts distinct remote hosts with an established connection in the output of `lsof -nP -iTCP`.
+pub fn parse_peers(lsof: str) -> u64 {
+    let hosts = Set.new<str>()
+    for line in lsof.lines() {
+        if !line.ends_with("(ESTABLISHED)") { continue }
+        let sides = line.split("->")
+        if sides.len() != 2 { continue }
+        let parts = fields(sides[1])[0].split(":")
+        let _ = parts.pop() ?? ""
+        let host = std.text.join(parts, ":")
+        if host == "127.0.0.1" || host == "[::1]" { continue }
+        let _ = hosts.insert(move host)
+    }
+    hosts.len()
+}
+
+pub fn ago(secs: u64) -> str {
+    if secs < 60 { "${secs}s" }
+    else if secs < 3600 { "${secs / 60}m" }
+    else if secs < 86400 { "${secs / 3600}h ${secs % 3600 / 60}m" }
+    else { "${secs / 86400}d ${secs % 86400 / 3600}h" }
+}
+
+priv fn proc_line(name: str, p: Option<Proc>) -> str {
+    match p {
+        .Some(x) => "$name: running for ${ago(x.up_secs)} (pid ${x.pid})"
+        .None => "$name: NOT RUNNING"
+    }
+}
+
+/// How many daemons in `after` are running as a different process than in `before`.
+pub fn restarted(before: Vec<Option<Proc>>, after: Vec<Option<Proc>>) -> u64 {
+    let n: u64 = 0
+    for i in 0..after.len() {
+        if after[i] is .Some(a) {
+            let same = if before[i] is .Some(b) { a.pid == b.pid } else { false }
+            if !same { n = n + 1 }
+        }
+    }
+    n
+}
+
+/// One line that says whether what a reset touches is up. It can't see whether the pointer crosses over.
+pub fn headline(r: Report) -> str {
+    let down: u64 = 0
+    for d in r.daemons { if d.is_none() { down = down + 1 } }
+    if down > 0 { return "🔴 $down of ${r.daemons.len()} services not running" }
+    match r.awdl {
+        .None => "🟡 Services running, couldn't check awdl0"
+        .Some(.Missing) => "🔴 awdl0 not found"
+        .Some(.Down) => "🔴 awdl0 is down"
+        .Some(.Inactive) => "🟡 Services running, awdl0 inactive"
+        .Some(.Active) => {
+            match r.peers {
+                .None => "🟡 Services running, couldn't check devices"
+                .Some(n) => if n > 0 { "🟢 Running, device connected" } else { "🟡 Running, no device connected" }
+            }
+        }
+    }
+}
+
+pub fn lines(r: Report) -> Vec<str> {
+    let out: Vec<str> = [headline(r)]
+    out.push(match r.awdl {
+        .None => "awdl0: couldn't check"
+        .Some(.Missing) => "awdl0: not found"
+        .Some(.Down) => "awdl0: down"
+        .Some(.Inactive) => "awdl0: up, inactive"
+        .Some(.Active) => "awdl0: up, active"
+    })
+    for i in 0..r.daemons.len() { out.push(proc_line(DAEMONS[i], r.daemons[i])) }
+    out.push(match r.peers {
+        .None => "Devices: couldn't check"
+        .Some(n) => "Devices: $n connected"
+    })
+    out.push(proc_line("Relink", r.relink))
+    out.push(match r.last {
+        .None => "Last reset: none recorded"
+        .Some(l) => "Last reset: ${ago(if r.now > l.at { r.now - l.at } else { 0 })} ago, ${l.restarted} of ${DAEMONS.len()} services restarted"
+    })
+    out
+}
+
+/// Standard output of a tool, or `.None` if it could not run or failed.
+priv fn output(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 3000000000)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => if o.status is .Code { code: 0 } && !o.timed_out { .Some(o.stdout.clone()) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn processes() -> str needs { std.sys.Process } {
+    output("/bin/ps", ["-axo", "pid=,etime=,comm="]) ?? ""
+}
+
+priv fn daemons_in(ps: str) -> Vec<Option<Proc>> {
+    let out: Vec<Option<Proc>> = []
+    for d in DAEMONS { out.push(find_proc(ps, d)) }
+    out
+}
+
+pub fn daemons() -> Vec<Option<Proc>> needs { std.sys.Process } { daemons_in(processes()) }
+
+pub fn now_secs() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
+/// `skip` is a process that must not count as the running app: `--diagnose` itself.
+pub fn collect(last: Option<LastReset>, skip: u64) -> Report needs { std.sys.Process, std.sys.Clock } {
+    let ps = processes()
+    Report {
+        daemons: daemons_in(ps)
+        awdl: output("/sbin/ifconfig", ["awdl0"]).map { move s => parse_awdl(s) }
+        // Not `netstat`: macOS gives it an empty list, and no error, when this app starts it.
+        peers: output("/usr/sbin/lsof", ["-nP", "-w", "-a", "-iTCP", "-c", "rapportd", "-c", "UniversalControl"]).map { move s => parse_peers(s) }
+        relink: find_proc(ps, "Relink", skip)
+        last
+        now: now_secs()
+    }
+}

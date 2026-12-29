@@ -1,0 +1,199 @@
+/// The menu bar app. `Relink --diagnose` prints the diagnostics instead of starting it.
+namespace relink
+
+priv const SCRIPT: str = "do shell script \"/sbin/ifconfig awdl0 up; /usr/bin/killall -9 UniversalControl; /usr/bin/killall sharingd rapportd; true\" with administrator privileges"
+priv const USER_CANCELLED: i32 = -128
+priv const ACCESSORY: i64 = 1
+priv const SQUARE: f64 = -2.0
+
+/// Any Objective-C object. AppKit owns the ones that aren't released here.
+@derive(Copy) @repr(transparent)
+pub struct Obj { priv raw: u64 }
+
+@derive(Copy) @repr(transparent)
+pub struct Sel { priv raw: u64 }
+
+/// The parts of the Objective-C runtime that make a class.
+pub extern service Runtime {
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn allocate_class(parent: Obj, name: std.ffi.CStr, extra: std.ffi.CSize) -> Option<Obj> = "objc_allocateClassPair"
+    fn add_method(c: Obj, sel: Sel, imp: std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>, types: std.ffi.CStr) -> u8 = "class_addMethod"
+    fn register_class(c: Obj) = "objc_registerClassPair"
+    fn push_pool() -> Obj = "objc_autoreleasePoolPush"
+    fn pop_pool(pool: Obj) = "objc_autoreleasePoolPop"
+}
+
+pub extern service AppKit {
+    @objc_class("NSObject") fn object_class() -> Obj
+    @objc_class("NSApplication") fn app_class() -> Obj
+    @objc_class("NSStatusBar") fn bar_class() -> Obj
+    @objc_class("NSString") fn string_class() -> Obj
+    @objc_class("NSImage") fn image_class() -> Obj
+    @objc_class("NSMenu") fn menu_class() -> Obj
+    @objc_class("NSMenuItem") fn item_class() -> Obj
+    @objc_class("NSAppleScript") fn script_class() -> Obj
+    @objc_class("NSAlert") fn alert_class() -> Obj
+    @objc_class("NSUserDefaults") fn defaults_class() -> Obj
+
+    @objc("new") fn make(c: Obj) -> Obj
+    @objc("alloc") fn alloc(c: Obj) -> Obj
+    @objc("retain") fn retain(o: Obj) -> Obj
+    @objc("release") fn release(o: Obj)
+
+    @objc("sharedApplication") fn shared_app(c: Obj) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> u8
+    @objc("activateIgnoringOtherApps:") fn activate(app: Obj, yes: u8)
+    @objc("run") fn run(app: Obj)
+
+    @objc("systemStatusBar") fn system_bar(c: Obj) -> Obj
+    @objc("statusItemWithLength:") fn status_item(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Option<Obj>
+    @objc("setImage:") fn set_image(button: Obj, image: Option<Obj>)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(c: Obj, name: Obj, label: Obj) -> Option<Obj>
+    @objc("setMenu:") fn set_menu(item: Obj, menu: Obj)
+
+    @objc("setDelegate:") fn set_delegate(menu: Obj, delegate: Obj)
+    @objc("removeAllItems") fn clear(menu: Obj)
+    @objc("separatorItem") fn separator(c: Obj) -> Obj
+    @objc("addItem:") fn add_item(menu: Obj, item: Obj)
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add(menu: Obj, title: Obj, action: Option<Sel>, key: Obj) -> Obj
+    @objc("setTarget:") fn set_target(item: Obj, target: Obj)
+
+    @objc("stringWithUTF8String:") fn string(c: Obj, s: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<std.ffi.CStr>
+
+    @objc("initWithSource:") fn init_script(s: Obj, source: Obj) -> Option<Obj>
+    @objc("executeAndReturnError:") fn execute(s: Obj, mut err: Option<Obj>) -> Option<Obj>
+    @objc("objectForKey:") fn get(dict: Obj, key: Obj) -> Option<Obj>
+    @objc("intValue") fn int_value(n: Obj) -> i32
+
+    @objc("setMessageText:") fn set_message(alert: Obj, s: Obj)
+    @objc("setInformativeText:") fn set_detail(alert: Obj, s: Obj)
+    @objc("runModal") fn run_modal(alert: Obj) -> i64
+
+    @objc("standardUserDefaults") fn defaults(c: Obj) -> Obj
+    @objc("setInteger:forKey:") fn set_int(d: Obj, n: i64, key: Obj)
+    @objc("integerForKey:") fn get_int(d: Obj, key: Obj) -> i64
+
+    @c_symbol("relink_menu_needs_update") fn menu_needs_update_cb() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+    @c_symbol("relink_reset") fn reset_cb() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>
+}
+
+priv fn ns(s: str) -> Obj needs { AppKit } {
+    provide { std.mem.Arena } {
+        AppKit.string(AppKit.string_class(), std.ffi.CStr.from_str(s) ?? c"")
+    }
+}
+
+priv fn last_reset() -> Option<LastReset> needs { AppKit } {
+    let d = AppKit.defaults(AppKit.defaults_class())
+    let at = AppKit.get_int(d, ns("lastResetAt"))
+    if at <= 0 { return .None }
+    .Some(LastReset { at: at.to_u64(), restarted: std.num.max(AppKit.get_int(d, ns("lastResetRestarted")), 0).to_u64() })
+}
+
+priv fn save_reset(l: LastReset) needs { AppKit } {
+    let d = AppKit.defaults(AppKit.defaults_class())
+    AppKit.set_int(d, l.at.to_i64(), ns("lastResetAt"))
+    AppKit.set_int(d, l.restarted.to_i64(), ns("lastResetRestarted"))
+}
+
+/// Rebuilds the menu each time it opens, so the diagnostics are never stale.
+@c_fn("relink_menu_needs_update")
+pub fn menu_needs_update(this: Obj, _cmd: Sel, menu: Obj) {
+    provide { AppKit, Runtime, std.sys.SystemProcess, std.sys.Clock.Live } {
+        AppKit.clear(menu)
+        // Without an action, AppKit shows these as plain, disabled text.
+        for l in lines(collect(last_reset(), 0)) { let _ = AppKit.add(menu, ns(l), .None, ns("")) }
+        AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
+        let reset = AppKit.add(menu, ns("Reset link"), .Some(Runtime.selector(c"reset:")), ns("r"))
+        AppKit.set_target(reset, this)
+        AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
+        let _ = AppKit.add(menu, ns("Quit"), .Some(Runtime.selector(c"terminate:")), ns("q"))
+    }
+}
+
+priv fn alert(title: str, detail: str) needs { AppKit } {
+    AppKit.activate(AppKit.shared_app(AppKit.app_class()), 1)
+    let a = AppKit.make(AppKit.alert_class())
+    AppKit.set_message(a, ns(title))
+    AppKit.set_detail(a, ns(detail))
+    let _ = AppKit.run_modal(a)
+    AppKit.release(a)
+}
+
+/// Runs an AppleScript. `.None` when it worked, else the error's number and message.
+priv fn run_script(source: str) -> Option<(i32, str)> needs { AppKit } {
+    let .Some(script) = AppKit.init_script(AppKit.alloc(AppKit.script_class()), ns(source)) else {
+        return .Some((0, "Couldn't create the reset script."))
+    }
+    let err: Option<Obj> = .None
+    let _ = AppKit.execute(script, mut err)
+    AppKit.release(script)
+    let .Some(e) = err else { return .None }
+    let number = if AppKit.get(e, ns("NSAppleScriptErrorNumber")) is .Some(n) { AppKit.int_value(n) } else { 0 }
+    let message = "Unknown error ($number)."
+    if AppKit.get(e, ns("NSAppleScriptErrorMessage")) is .Some(m) {
+        if AppKit.utf8(m) is .Some(c) { message = c.to_str() ?? message }
+    }
+    .Some((number, message))
+}
+
+/// Resets, then waits up to five seconds to see every daemon come back as a new process.
+@c_fn("relink_reset")
+pub fn reset(_this: Obj, _cmd: Sel, _sender: Obj) {
+    provide { AppKit, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let before = daemons()
+        if run_script(SCRIPT) is .Some(e) {
+            if e.0 != USER_CANCELLED { alert("Reset failed", e.1) }
+            return
+        }
+        let at = now_secs()
+        let n = restarted(before, daemons())
+        for _ in 0..20 {
+            if n == DAEMONS.len() { break }
+            std.sys.Clock.sleep(std.time.millis(250))
+            n = restarted(before, daemons())
+        }
+        save_reset(LastReset { at, restarted: n })
+        if n < DAEMONS.len() {
+            alert("Reset ran, but not everything restarted", "$n of ${DAEMONS.len()} services restarted within 5 seconds. Open the Relink menu to see which.")
+        }
+    }
+}
+
+/// An `NSObject` subclass whose instance is the menu's delegate and the target of "Reset link".
+priv fn make_delegate() -> Option<Obj> needs { AppKit, Runtime } {
+    let .Some(c) = Runtime.allocate_class(AppKit.object_class(), c"RelinkDelegate", std.ffi.CSize.from_u64(0)) else { return .None }
+    let updates = Runtime.add_method(c, Runtime.selector(c"menuNeedsUpdate:"), AppKit.menu_needs_update_cb(), c"v@:@")
+    let resets = Runtime.add_method(c, Runtime.selector(c"reset:"), AppKit.reset_cb(), c"v@:@")
+    Runtime.register_class(c)
+    if updates != 0 && resets != 0 { .Some(AppKit.make(c)) } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, AppKit, Runtime } {
+        let pool = Runtime.push_pool()
+        defer Runtime.pop_pool(pool)
+        if std.os.args().contains("--diagnose") {
+            let text = std.text.join(lines(collect(last_reset(), std.sys.Process.pid().to_u64())), "\n")
+            return try { std.sys.Stdio.write_out("$text\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+        }
+        let app = AppKit.shared_app(AppKit.app_class())
+        let _ = AppKit.set_policy(app, ACCESSORY)
+        let .Some(delegate) = make_delegate() else {
+            std.sys.Stdio.eprintln("relink: couldn't register the menu delegate")
+            return 1
+        }
+        let menu = AppKit.make(AppKit.menu_class())
+        AppKit.set_delegate(menu, delegate)
+        // Never released: the status item lives as long as the app.
+        let item = AppKit.retain(AppKit.status_item(AppKit.system_bar(AppKit.bar_class()), SQUARE))
+        if AppKit.button(item) is .Some(b) {
+            AppKit.set_image(b, AppKit.symbol(AppKit.image_class(), ns("cursorarrow.rays"), ns("Relink")))
+        }
+        AppKit.set_menu(item, menu)
+        AppKit.run(app)
+        0
+    }
+}

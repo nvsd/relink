@@ -1,0 +1,12 @@
+namespace relink
+
+test "scripts report success, cancellation and errors" {
+    provide { AppKit, Runtime } {
+        let pool = Runtime.push_pool()
+        defer Runtime.pop_pool(pool)
+        assert run_script("do shell script \"true\"") is .None
+        assert run_script("error \"User canceled.\" number -128") == .Some((USER_CANCELLED, "User canceled."))
+        assert run_script("error \"boom\" number 7") == .Some((7, "boom"))
+        assert run_script("this is not a script") is .Some(_)
+    }
+}
