@@ -4,16 +4,19 @@ namespace relink
 /// The daemons that a reset restarts.
 pub const DAEMONS: [str; 3] = ["UniversalControl", "sharingd", "rapportd"]
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct Proc { pid: u64, up_secs: u64 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum Awdl { Missing, Down, Inactive, Active }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct LastReset { at: u64, restarted: u64 }
 
+@derive(std.Json)
 pub struct Report {
+    /// Human-readable computer name (e.g. `Zack’s MacBook Pro`).
+    computer: str
     /// In the order of `DAEMONS`.
     daemons: Vec<Option<Proc>>
     /// `.None` when the tool that reports it could not run.
@@ -107,44 +110,55 @@ pub fn restarted(before: Vec<Option<Proc>>, after: Vec<Option<Proc>>) -> u64 {
     n
 }
 
-/// One line that says whether what a reset touches is up. It can't see whether the pointer crosses over.
-pub fn headline(r: Report) -> str {
+priv fn status(r: Report) -> (str, str) {
     let down: u64 = 0
     for d in r.daemons { if d.is_none() { down = down + 1 } }
-    if down > 0 { return "🔴 $down of ${r.daemons.len()} services not running" }
+    if down > 0 { return ("🔴", "$down of ${r.daemons.len()} services not running") }
     match r.awdl {
-        .None => "🟡 Services running, couldn't check awdl0"
-        .Some(.Missing) => "🔴 awdl0 not found"
-        .Some(.Down) => "🔴 awdl0 is down"
-        .Some(.Inactive) => "🟡 Services running, awdl0 inactive"
+        .None => ("🟡", "Services running, couldn't check awdl0")
+        .Some(.Missing) => ("🔴", "awdl0 not found")
+        .Some(.Down) => ("🔴", "awdl0 is down")
+        .Some(.Inactive) => ("🟡", "Services running, awdl0 inactive")
         .Some(.Active) => {
             match r.peers {
-                .None => "🟡 Services running, couldn't check devices"
-                .Some(n) => if n > 0 { "🟢 Running, device connected" } else { "🟡 Running, no device connected" }
+                .None => ("🟡", "Services running, couldn't check devices")
+                .Some(n) => if n > 0 { ("🟢", "Running, device connected") } else { ("🟡", "Running, no device connected") }
             }
         }
     }
 }
 
-pub fn lines(r: Report) -> Vec<str> {
-    let out: Vec<str> = [headline(r)]
-    out.push(match r.awdl {
+/// Formats one machine's diagnostic section for the menu and `--diagnose`.
+pub fn section_lines(r: Report, is_local: bool) -> Vec<str> {
+    let (icon, text) = status(r)
+    let label = if r.computer.is_empty() {
+        if is_local { "This Mac" } else { "Unknown Mac" }
+    } else if is_local {
+        "${r.computer} (this Mac)"
+    } else {
+        r.computer.clone()
+    }
+    let out: Vec<str> = ["$icon $label — $text"]
+    let awdl_text = match r.awdl {
         .None => "awdl0: couldn't check"
         .Some(.Missing) => "awdl0: not found"
         .Some(.Down) => "awdl0: down"
         .Some(.Inactive) => "awdl0: up, inactive"
         .Some(.Active) => "awdl0: up, active"
-    })
-    for i in 0..r.daemons.len() { out.push(proc_line(DAEMONS[i], r.daemons[i])) }
-    out.push(match r.peers {
+    }
+    out.push("  $awdl_text")
+    for i in 0..r.daemons.len() { out.push("  ${proc_line(DAEMONS[i], r.daemons[i])}") }
+    let peers_text = match r.peers {
         .None => "Devices: couldn't check"
         .Some(n) => "Devices: $n connected"
-    })
-    out.push(proc_line("Relink", r.relink))
-    out.push(match r.last {
+    }
+    out.push("  $peers_text")
+    out.push("  ${proc_line("Relink", r.relink)}")
+    let last_text = match r.last {
         .None => "Last reset: none recorded"
         .Some(l) => "Last reset: ${ago(if r.now > l.at { r.now - l.at } else { 0 })} ago, ${l.restarted} of ${DAEMONS.len()} services restarted"
-    })
+    }
+    out.push("  $last_text")
     out
 }
 
@@ -157,6 +171,23 @@ priv fn output(program: str, args: [str]) -> Option<str> needs { std.sys.Process
         .Ok(o) => if o.status is .Code { code: 0 } && !o.timed_out { .Some(o.stdout.clone()) } else { .None }
         .Err(_) => .None
     }
+}
+
+priv fn non_empty_trimmed(s: Option<str>) -> Option<str> {
+    match s {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { .None } else { .Some(move t) }
+        }
+        .None => .None
+    }
+}
+
+pub fn computer_name() -> str needs { std.sys.Process } {
+    if non_empty_trimmed(output("/usr/sbin/scutil", ["--get", "ComputerName"])) is .Some(n) { return n }
+    if non_empty_trimmed(output("/usr/sbin/scutil", ["--get", "LocalHostName"])) is .Some(n) { return n }
+    if non_empty_trimmed(output("/bin/hostname", ["-s"])) is .Some(n) { return n }
+    "This Mac"
 }
 
 priv fn processes() -> str needs { std.sys.Process } {
@@ -177,6 +208,7 @@ pub fn now_secs() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 10
 pub fn collect(last: Option<LastReset>, skip: u64) -> Report needs { std.sys.Process, std.sys.Clock } {
     let ps = processes()
     Report {
+        computer: computer_name()
         daemons: daemons_in(ps)
         awdl: output("/sbin/ifconfig", ["awdl0"]).map { move s => parse_awdl(s) }
         // Not `netstat`: macOS gives it an empty list, and no error, when this app starts it.

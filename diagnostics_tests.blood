@@ -39,16 +39,87 @@ test "restart is judged by pid" {
 
 test "headline never claims health it did not see" {
     let p = Proc { pid: 1, up_secs: 5 }
-    let r = Report { daemons: [.Some(p), .Some(p), .Some(p)], awdl: .Some(.Active), peers: .Some(1), relink: .Some(p), last: .Some(LastReset { at: 100, restarted: 3 }), now: 220 }
-    assert headline(r) == "🟢 Running, device connected"
-    assert lines(r)[7] == "Last reset: 2m ago, 3 of 3 services restarted"
+    let r = Report { computer: "Zack’s MacBook Pro", daemons: [.Some(p), .Some(p), .Some(p)], awdl: .Some(.Active), peers: .Some(1), relink: .Some(p), last: .Some(LastReset { at: 100, restarted: 3 }), now: 220 }
+    assert section_lines(r, true)[0] == "🟢 Zack’s MacBook Pro (this Mac) — Running, device connected"
+    assert section_lines(r, false)[0] == "🟢 Zack’s MacBook Pro — Running, device connected"
+    assert section_lines(r, true)[7] == "  Last reset: 2m ago, 3 of 3 services restarted"
     r.peers = .Some(0)
-    assert headline(r) == "🟡 Running, no device connected"
+    assert section_lines(r, false)[0] == "🟡 Zack’s MacBook Pro — Running, no device connected"
     r.peers = .None
-    assert headline(r).starts_with("🟡")
+    assert section_lines(r, false)[0].starts_with("🟡")
     r.awdl = .Some(.Down)
-    assert headline(r) == "🔴 awdl0 is down"
+    assert section_lines(r, false)[0] == "🔴 Zack’s MacBook Pro — awdl0 is down"
     r.daemons = [.Some(p), .None, .Some(p)]
-    assert headline(r) == "🔴 1 of 3 services not running"
-    assert lines(r)[3] == "sharingd: NOT RUNNING"
+    assert section_lines(r, false)[0] == "🔴 Zack’s MacBook Pro — 1 of 3 services not running"
+    assert section_lines(r, true)[3] == "  sharingd: NOT RUNNING"
+}
+
+test "report json round-trip and peer merging" {
+    let p = Proc { pid: 42, up_secs: 120 }
+    let mothership = Report {
+        computer: "Mothership"
+        daemons: [.Some(p), .None, .Some(p)]
+        awdl: .Some(.Down)
+        peers: .Some(0)
+        relink: .Some(p)
+        last: .Some(LastReset { at: 50, restarted: 2 })
+        now: 170
+    }
+    let decoded = decode_report(encode_report(mothership))
+    assert decoded is .Some(_)
+    let .Some(d) = decoded else { return }
+    assert d.computer == "Mothership"
+    assert d.awdl == .Some(.Down)
+    assert d.daemons[1] is .None
+    assert d.last == .Some(LastReset { at: 50, restarted: 2 })
+    assert decode_report("not json") is .None
+
+    let self_r = Report { computer: "Zack’s MacBook Pro", daemons: [], awdl: .None, peers: .None, relink: .None, last: .None, now: 0 }
+    let mini = Report { computer: "Mac mini", daemons: [], awdl: .None, peers: .None, relink: .None, last: .None, now: 0 }
+    let merged = merge_peers("Zack’s MacBook Pro", [mothership.clone(), self_r, mothership, mini])
+    assert merged.len() == 2
+    assert merged[0].computer == "Mac mini"
+    assert merged[1].computer == "Mothership"
+}
+
+test "peer responder answers udp diagnose probes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port_ch = std.sync.Channel.new<u16>(1)
+        scope {
+            let server = fork {
+                match open_peer_listener(0) {
+                    .Some(fd) => {
+                        let port = (try std.sys.Net.local_port(fd)).unwrap_or(0)
+                        port_ch.send(port)
+                        serve_on(move fd, "")
+                    }
+                    .None => { let _ = port_ch.send(0) }
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            let port = (try port_ch.recv()).unwrap_or(0)
+            assert port > 0
+            let client = (try std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 })).ok()
+            assert client is .Some(_)
+            match move client {
+                .Some(fd) => {
+                    defer std.sys.Net.close_quiet(move fd)
+                    let target = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+                    let probe = std.bytes.of_str("relink:diagnose:v1")
+                    let _ = try std.sys.Net.send_to(fd, target, probe.view_of())
+                    let buf = std.bytes.Bytes.new()
+                    let recv = try std.sys.Net.recv_from(fd, mut buf, 8192)
+                    assert recv.is_ok()
+                    let text = (try buf.to_str()).unwrap_or("")
+                    let decoded = decode_report(text)
+                    assert decoded is .Some(_)
+                    if decoded is .Some(r) {
+                        assert !r.computer.is_empty()
+                    }
+                }
+                .None => ()
+            }
+        }
+        std.sync.Channel.release(move port_ch)
+    }
 }

@@ -1,0 +1,156 @@
+/// LAN peer discovery and diagnostics exchange over UDP multicast/broadcast.
+namespace relink
+
+pub const PEER_PORT: u16 = 47471
+priv const PROBE_MSG: str = "relink:diagnose:v1"
+priv const MAX_PACKET: u64 = 8192
+
+priv fn multicast_ip() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([239, 255, 77, 77]) }
+priv fn broadcast_ip() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([255, 255, 255, 255]) }
+
+pub fn encode_report(r: Report) -> str { std.json.encode(r) }
+
+pub fn decode_report(s: str) -> Option<Report> {
+    match try std.json.decode<Report>(s) {
+        .Ok(r) => .Some(move r)
+        .Err(_) => .None
+    }
+}
+
+/// Deduplicates incoming peer reports by computer name, drops the local machine, and sorts by name.
+pub fn merge_peers(local_computer: str, incoming: Vec<Report>) -> Vec<Report> {
+    let seen = Set.new<str>()
+    let out: Vec<Report> = []
+    for r in incoming {
+        if r.computer.is_empty() || r.computer == local_computer { continue }
+        if seen.insert(r.computer.clone()) {
+            out.push(r.clone())
+        }
+    }
+    out.sort_by { a, b => a.computer.cmp(b.computer) }
+    out
+}
+
+/// Binds a UDP socket on `port` and joins the Relink LAN multicast group on active IPv4 interfaces.
+pub fn open_peer_listener(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port }
+    let .Ok(fd) = try std.sys.bind_udp(addr) else { return .None }
+    let group = multicast_ip()
+    let _ = try std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED)
+    if (try std.sys.Net.local_addrs()) is .Ok(addrs) {
+        for ip in addrs {
+            if ip == std.sys.Ipv4Addr.LOCALHOST { continue }
+            let _ = try std.sys.Net.join_multicast_v4(fd, group, ip)
+        }
+    }
+    .Some(move fd)
+}
+
+pub fn cached_reset_path() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var("HOME").map { move h => "$h/Library/Caches/com.zacknovosad.relink.last_reset.json" }
+}
+
+pub fn load_cached_reset_at(path: str) -> Option<LastReset> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(s) = text else { return .None }
+    (try std.json.decode<LastReset>(s)).ok()
+}
+
+pub fn save_cached_reset(l: LastReset) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = cached_reset_path() else { return }
+    let _ = try std.sys.write_text(path, std.json.encode(l))
+}
+
+/// Answers incoming `relink:diagnose:v1` probes on `fd` with this Mac's current `Report` as JSON.
+pub fn serve_on(move fd: std.os.Fd, reset_path: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    defer std.sys.Net.close_quiet(move fd)
+    loop {
+        let buf = std.bytes.Bytes.new()
+        let info = match try std.sys.Net.recv_from(fd, mut buf, 1024) {
+            .Ok(i) => i
+            .Err(e) => {
+                if e.kind is .Other { code } {
+                    if code == std.os.ECANCELED { break }
+                }
+                break
+            }
+        }
+        let .Ok(msg) = try buf.to_str() else { continue }
+        if msg != PROBE_MSG { continue }
+        let report = collect(load_cached_reset_at(reset_path), 0)
+        let payload = std.bytes.of_str(encode_report(report))
+        let _ = try std.sys.Net.send_to(fd, info.addr, payload.view_of())
+    }
+}
+
+/// Sends probes to `targets`, collects local diagnostics in parallel, and gathers peer replies up to `wait_ms`.
+pub fn collect_with_targets(
+    last: Option<LastReset>,
+    skip: u64,
+    targets: [std.sys.SocketAddr],
+    wait_ms: u64 = 400,
+) -> (Report, Vec<Report>) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let probe_fd: Option<std.os.Fd> = match try std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }) {
+        .Ok(fd) => {
+            let _ = try std.sys.Net.set_broadcast(fd, true)
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let probe = std.bytes.of_str(PROBE_MSG)
+            for t in targets {
+                let _ = try std.sys.Net.send_to(fd, t, probe.view_of())
+            }
+            .Some(move fd)
+        }
+        .Err(_) => .None
+    }
+
+    let start = std.sys.Clock.now()
+    let local = collect(last, skip)
+    let incoming: Vec<Report> = []
+
+    match move probe_fd {
+        .Some(fd) => {
+            defer std.sys.Net.close_quiet(move fd)
+            let wait_ns = wait_ms * 1000000
+            loop {
+                let drained = false
+                loop {
+                    let buf = std.bytes.Bytes.new()
+                    match try std.sys.Net.recv_from(fd, mut buf, MAX_PACKET) {
+                        .Ok(_) => {
+                            if (try buf.to_str()) is .Ok(text) {
+                                if decode_report(text) is .Some(r) {
+                                    incoming.push(move r)
+                                }
+                            }
+                        }
+                        .Err(_) => {
+                            drained = true
+                            break
+                        }
+                    }
+                }
+                let elapsed = std.sys.Clock.now() - start
+                if elapsed >= wait_ns { break }
+                if drained { std.sys.Clock.sleep(std.time.millis(25)) }
+            }
+        }
+        .None => ()
+    }
+
+    let peers = merge_peers(local.computer, incoming)
+    (move local, move peers)
+}
+
+/// Collects this Mac's diagnostics and queries any other Relink instances on the local network.
+pub fn collect_all(last: Option<LastReset>, skip: u64, wait_ms: u64 = 400, port: u16 = PEER_PORT) -> (Report, Vec<Report>) needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    collect_with_targets(
+        last,
+        skip,
+        [
+            std.sys.SocketAddr.V4 { ip: multicast_ip(), port },
+            std.sys.SocketAddr.V4 { ip: broadcast_ip(), port },
+        ],
+        wait_ms,
+    )
+}

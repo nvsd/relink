@@ -92,21 +92,33 @@ priv fn last_reset() -> Option<LastReset> needs { AppKit } {
     .Some(LastReset { at: at.to_u64(), restarted: std.num.max(AppKit.get_int(d, ns("lastResetRestarted")), 0).to_u64() })
 }
 
-priv fn save_reset(l: LastReset) needs { AppKit } {
+priv fn save_reset(l: LastReset) needs { AppKit, std.sys.Env, std.sys.Fs } {
     let d = AppKit.defaults(AppKit.defaults_class())
     AppKit.set_int(d, l.at.to_i64(), ns("lastResetAt"))
     AppKit.set_int(d, l.restarted.to_i64(), ns("lastResetRestarted"))
+    save_cached_reset(l)
 }
 
 /// Rebuilds the menu each time it opens, so the diagnostics are never stale.
 @c_fn("relink_menu_needs_update")
 pub fn menu_needs_update(this: Obj, _cmd: Sel, menu: Obj) {
-    provide { AppKit, Runtime, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { AppKit, Runtime, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live } {
         AppKit.clear(menu)
+        let (local, peers) = collect_all(last_reset(), 0)
         // Without an action, AppKit shows these as plain, disabled text.
-        for l in lines(collect(last_reset(), 0)) { let _ = AppKit.add(menu, ns(l), .None, ns("")) }
+        for l in section_lines(local, true) { let _ = AppKit.add(menu, ns(l), .None, ns("")) }
+        if peers.is_empty() {
+            AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
+            let _ = AppKit.add(menu, ns("Other Macs: none found on local network"), .None, ns(""))
+        } else {
+            for p in peers {
+                AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
+                for l in section_lines(p, false) { let _ = AppKit.add(menu, ns(l), .None, ns("")) }
+            }
+        }
         AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
-        let reset = AppKit.add(menu, ns("Reset link"), .Some(Runtime.selector(c"reset:")), ns("r"))
+        let reset_title = if local.computer.is_empty() { "Reset link" } else { "Reset link (${local.computer})" }
+        let reset = AppKit.add(menu, ns(reset_title), .Some(Runtime.selector(c"reset:")), ns("r"))
         AppKit.set_target(reset, this)
         AppKit.add_item(menu, AppKit.separator(AppKit.item_class()))
         let _ = AppKit.add(menu, ns("Quit"), .Some(Runtime.selector(c"terminate:")), ns("q"))
@@ -142,7 +154,7 @@ priv fn run_script(source: str) -> Option<(i32, str)> needs { AppKit } {
 /// Resets, then waits up to five seconds to see every daemon come back as a new process.
 @c_fn("relink_reset")
 pub fn reset(_this: Obj, _cmd: Sel, _sender: Obj) {
-    provide { AppKit, std.sys.SystemProcess, std.sys.Clock.Live } {
+    provide { AppKit, std.sys.Host } {
         let before = daemons()
         if run_script(SCRIPT) is .Some(e) {
             if e.0 != USER_CANCELLED { alert("Reset failed", e.1) }
@@ -172,28 +184,63 @@ priv fn make_delegate() -> Option<Obj> needs { AppKit, Runtime } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, AppKit, Runtime } {
-        let pool = Runtime.push_pool()
-        defer Runtime.pop_pool(pool)
+    provide { std.sys.Host } {
         if std.os.args().contains("--diagnose") {
-            let text = std.text.join(lines(collect(last_reset(), std.sys.Process.pid().to_u64())), "\n")
+            let last = provide { AppKit, Runtime } {
+                let pool = Runtime.push_pool()
+                defer Runtime.pop_pool(pool)
+                last_reset()
+            }
+            let (local, peers) = collect_all(last, std.sys.Process.pid().to_u64())
+            let out = section_lines(local, true)
+            if peers.is_empty() {
+                out.push("")
+                out.push("Other Macs: none found on local network")
+            } else {
+                for p in peers {
+                    out.push("")
+                    for l in section_lines(p, false) { out.push(l.clone()) }
+                }
+            }
+            let text = std.text.join(out, "\n")
             return try { std.sys.Stdio.write_out("$text\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
         }
-        let app = AppKit.shared_app(AppKit.app_class())
-        let _ = AppKit.set_policy(app, ACCESSORY)
-        let .Some(delegate) = make_delegate() else {
-            std.sys.Stdio.eprintln("relink: couldn't register the menu delegate")
-            return 1
+        let reset_path = std.sync.Shared.new(cached_reset_path() ?? "")
+        defer std.sync.Shared.release(move reset_path)
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let responder = fork {
+                    let rp = reset_path.share()
+                    defer std.sync.Shared.release(move rp)
+                    let path = rp.with { s => s.clone() }
+                    match open_peer_listener(PEER_PORT) {
+                        .Some(fd) => serve_on(move fd, path)
+                        .None => ()
+                    }
+                }
+                defer std.tasks.Task.cancel(move responder)
+                provide { AppKit, Runtime } {
+                    let pool = Runtime.push_pool()
+                    defer Runtime.pop_pool(pool)
+                    if last_reset() is .Some(l) { save_cached_reset(l) }
+                    let app = AppKit.shared_app(AppKit.app_class())
+                    let _ = AppKit.set_policy(app, ACCESSORY)
+                    let .Some(delegate) = make_delegate() else {
+                        std.sys.Stdio.eprintln("relink: couldn't register the menu delegate")
+                        return 1
+                    }
+                    let menu = AppKit.make(AppKit.menu_class())
+                    AppKit.set_delegate(menu, delegate)
+                    // Never released: the status item lives as long as the app.
+                    let item = AppKit.retain(AppKit.status_item(AppKit.system_bar(AppKit.bar_class()), SQUARE))
+                    if AppKit.button(item) is .Some(b) {
+                        AppKit.set_image(b, AppKit.symbol(AppKit.image_class(), ns("cursorarrow.rays"), ns("Relink")))
+                    }
+                    AppKit.set_menu(item, menu)
+                    AppKit.run(app)
+                    0
+                }
+            }
         }
-        let menu = AppKit.make(AppKit.menu_class())
-        AppKit.set_delegate(menu, delegate)
-        // Never released: the status item lives as long as the app.
-        let item = AppKit.retain(AppKit.status_item(AppKit.system_bar(AppKit.bar_class()), SQUARE))
-        if AppKit.button(item) is .Some(b) {
-            AppKit.set_image(b, AppKit.symbol(AppKit.image_class(), ns("cursorarrow.rays"), ns("Relink")))
-        }
-        AppKit.set_menu(item, menu)
-        AppKit.run(app)
-        0
     }
 }
